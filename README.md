@@ -87,3 +87,12 @@ python3 edk2/tools/bootimg.py check --image out/boot-uefi-v168.img --outdir out
 ## 许可
 
 `edk2/LICENSE`（BSD-2-Clause-Patent，来自上游），文档与工作流版权归原作者。
+
+## 本地静态检查（避免 18 秒一轮的编译返工）
+
+`tools/check-locals.py`：检查 C 函数体里 `for (X = ...)` 的循环变量是否已声明。
+`edk2.yml` 的 build job 第一步会跑它；`.githooks/pre-commit` 在有 `edk2/**/*.c` 改动时也会跑。
+
+```bash
+python3 tools/check-locals.py $(git ls-files 'edk2/**/*.c')
+```

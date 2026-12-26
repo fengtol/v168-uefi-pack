@@ -5,6 +5,16 @@ set -eu
 PAT='ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|(passwd|passphrase|secret|token|psk)[[:space:]]*[=:][[:space:]]*[^[:space:]]'
 FILES=$(git diff --cached --name-only --diff-filter=ACM)
 [ -z "$FILES" ] && exit 0
+
+# EDK2 的 C 源码：先查循环变量是否声明（CI 里编译 18 秒才会暴露的问题，在这里挡住）
+CFILES=$(echo "$FILES" | grep -E '^edk2/.*[.]c$' || true)
+if [ -n "$CFILES" ]; then
+  PY=$(command -v python3 || command -v python || true)
+  if [ -n "$PY" ]; then
+    "$PY" tools/check-locals.py $CFILES || exit 1
+  fi
+fi
+
 HIT=0
 for f in $FILES; do
   case "$f" in

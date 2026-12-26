@@ -54,6 +54,13 @@ jobs:
         with:
           fetch-depth: 1
 
+      - name: 静态检查（循环变量声明）
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(git ls-files 'edk2/**/*.c')
+          echo "检查 ${#files[@]} 个 C 文件"
+          python3 tools/check-locals.py "${files[@]}"
+
       - name: 安装构建依赖
         run: |
           set -euo pipefail

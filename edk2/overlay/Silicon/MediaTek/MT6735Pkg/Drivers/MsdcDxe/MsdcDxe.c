@@ -1500,6 +1500,7 @@ SdCardIdentification (
   EFI_STATUS Status;
   EFI_SD_MMC_PASS_THRU_PROTOCOL *PassThru;
   UINT32 Ocr;
+  UINT32 Attempt;
   UINT16 Rca;
   BOOLEAN S18r;
   BOOLEAN Xpc;
