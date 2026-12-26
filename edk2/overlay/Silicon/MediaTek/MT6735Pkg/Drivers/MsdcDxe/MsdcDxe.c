@@ -408,11 +408,16 @@ MsdcSetMclk (
     MicroSecondDelay (MSDC_POLL_DELAY_US); // V168
   } while (!(CfgReg & MSDC_CFG_CCKSB) && --Tries != 0); // V168: bounded
 
-  // Reenable clock
-  MsdcSetBits (Private, MSDC_CFG, MSDC_CFG_CCKPD);
-  if ((CfgReg & MSDC_CFG_CCKSB) == 0) {
-    DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u clock did not stabilise (MSDC_CFG=0x%x)\n",
-            Private->Index, CfgReg));
+  // V168: keep the clock pad ENABLED. MSDC_CFG_CCKPD is BIT1 = CKPDN ("clock pad down"),
+  // so upstream's MsdcSetBits() here gated the card clock off immediately after programming
+  // it -- the card then never answers: OCR stays 0x00000000 and SDC_STS stays busy forever,
+  // which is exactly what the device showed. Clear it and read back for the record.
+  MsdcClrBits (Private, MSDC_CFG, MSDC_CFG_CCKPD);
+  MsdcRead (Private, MSDC_CFG, &CfgReg);
+  if ((CfgReg & (MSDC_CFG_CCKSB | MSDC_CFG_CCKPD)) != MSDC_CFG_CCKSB) {
+    DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u clock not usable (MSDC_CFG=0x%x, CKSTB=%u, CKPDN=%u)\n",
+            Private->Index, CfgReg,
+            (CfgReg & MSDC_CFG_CCKSB) ? 1 : 0, (CfgReg & MSDC_CFG_CCKPD) ? 1 : 0));
   }
 
   // Needed because clock has been changed
