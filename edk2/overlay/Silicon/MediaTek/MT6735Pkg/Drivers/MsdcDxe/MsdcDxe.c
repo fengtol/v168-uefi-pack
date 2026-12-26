@@ -34,11 +34,11 @@
 #define MSDC_CMD_TIMEOUT_US      5000000
 #define MSDC_DATA_TIMEOUT_US     30000000
 
-// V168: eMMC 璇嗗埆闃舵鐨勪袱涓父閲?
-//   OCR 鐢靛帇绐楀彛 2.7鈥?.6 V锛坆it23:16 = 0xFF锛宐it15 = 0x8000锛夈€傛棫浠ｇ爜浼?0锛?
-//   瀹為檯鍙戝嚭鍘荤殑鏄?arg=0x40000000锛堝彧鏈?HCS锛夛紝閮ㄥ垎棰楃矑浼氫竴鐩?busy銆?
+// V168: eMMC / SD identification knobs.
+//  - OCR voltage window 2.7-3.6 V (bits 23:16 = 0xFF, bit 15 = 0x8000). Upstream passed 0,
+//    so the card received arg=0x40000000 (HCS only) and some parts stay busy forever.
+//  - Poll cap for CMD1 / ACMD41: 100 tries, then report and bail out instead of looping.
 #define EMMC_OCR_VOLTAGE_WINDOW  0x00FF8000
-//   CMD1 杞涓婇檺锛?00 娆?脳 100 ms = 10 s锛岃秴鏃惰繑鍥為敊璇€屼笉鏄寰幆銆?
 #define EMMC_OP_COND_MAX_TRIES   100
 
 /**
@@ -152,16 +152,15 @@ MsdcPassThru (
 
   Private = MSDC_PRIVATE_FROM_THIS (This);
 
-  // V168: 璇婃柇鈥斺€旀瘡鏉″懡浠よ繘鍑哄悇鎵撲竴琛岋紝鍗℃鏃惰兘瀹氫綅鍒板叿浣撴槸鍝潯鍛戒护銆佸弬鏁版槸浠€涔?
-  DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u CMD%u enter (arg=0x%x type=%u rsp=%u)\n",
-          Private->Index, Packet->SdMmcCmdBlk->CommandIndex,
-          Packet->SdMmcCmdBlk->CommandArgument, Packet->SdMmcCmdBlk->CommandType,
-          Packet->SdMmcCmdBlk->ResponseType));
-
   Status = MsdcSendCmd(Private, Packet);
 
-  DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u CMD%u exit status=%r\n",
-          Private->Index, Packet->SdMmcCmdBlk->CommandIndex, Status));
+  // V168: one line per *failed* command only; identification loops report their own
+  // summary, and normal block I/O stays silent so the screen is readable.
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u CMD%u failed %r (arg=0x%x rsp=%u)\n",
+            Private->Index, Packet->SdMmcCmdBlk->CommandIndex, Status,
+            Packet->SdMmcCmdBlk->CommandArgument, Packet->SdMmcCmdBlk->ResponseType));
+  }
 
   // V168: the command is always completed synchronously, but the UEFI spec
   // requires the caller's Event to be signalled when it supplied one. The
@@ -270,16 +269,15 @@ MsdcReset (
   UINT32 Reg;
   UINT32 Tries = MSDC_HW_POLL_MAX_TRIES; // V168
   MsdcSetBits (Private, MSDC_CFG, MSDC_CFG_RST);
-  // V168: 璇婃柇鈥斺€斿浣嶆槸 CMD0 涔嬪墠鐨勭涓€姝ワ紝鍗′綇鏃剁敤鏉ュ尯鍒嗐€屽啓涓嶈繘瀵勫瓨鍣ㄣ€嶈繕鏄€屽浣嶄笉瀹屾垚銆?
-  MsdcRead (Private, MSDC_CFG, &Reg);
-  DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u reset start (MSDC_CFG=0x%x)\n", Private->Index, Reg));
   do
   {
     MsdcRead (Private, MSDC_CFG, &Reg);
     MicroSecondDelay (MSDC_POLL_DELAY_US); // V168
   } while ((Reg & MSDC_CFG_RST) && --Tries != 0); // V168: bounded
-  DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u reset done (MSDC_CFG=0x%x, tries left %u%s)\n",
-          Private->Index, Reg, Tries, (Reg & MSDC_CFG_RST) ? ", STILL SET" : ""));
+  if ((Reg & MSDC_CFG_RST) != 0) {
+    DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u reset did not complete (MSDC_CFG=0x%x)\n",
+            Private->Index, Reg));
+  }
 }
 
 VOID
@@ -412,15 +410,9 @@ MsdcSetMclk (
 
   // Reenable clock
   MsdcSetBits (Private, MSDC_CFG, MSDC_CFG_CCKPD);
-
-  // V168: 璇婃柇鈥斺€旂‘璁ゆ椂閽熺湡鐨勫紑鍑烘潵浜嗭紙CCKSB 缃綅銆丆CKPD 宸叉竻锛?
-  {
-    UINT32 CfgNow = 0;
-
-    MsdcRead (Private, MSDC_CFG, &CfgNow);
-    DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u clk applied (MSDC_CFG=0x%x, CCKSB=%u, CCKPD=%u)\n",
-            Private->Index, CfgNow,
-            (CfgNow & MSDC_CFG_CCKSB) ? 1 : 0, (CfgNow & MSDC_CFG_CCKPD) ? 1 : 0));
+  if ((CfgReg & MSDC_CFG_CCKSB) == 0) {
+    DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u clock did not stabilise (MSDC_CFG=0x%x)\n",
+            Private->Index, CfgReg));
   }
 
   // Needed because clock has been changed
@@ -794,19 +786,6 @@ MsdcSendCmd (
     MsdcWrite (Private, SDC_BLK_NUM, BlkLen);
   }
 
-  // V168: 璇婃柇鈥斺€斿彂鍛戒护鍓嶆妸鍏抽敭瀵勫瓨鍣ㄦ墦鍑烘潵锛堟帶鍒跺櫒鏄惁宸查€€鍑哄浣嶃€佹椂閽?浣嶅/瓒呮椂鏄惁灏变綅锛?
-  {
-    UINT32 MCfg = 0, SCfg = 0, SSts = 0;
-
-    MsdcRead (Private, MSDC_CFG, &MCfg);
-    MsdcRead (Private, SDC_CFG, &SCfg);
-    MsdcRead (Private, SDC_STS, &SSts);
-    DEBUG ((DEBUG_ERROR,
-            "MsdcDxe: MSDC%u CMD%u raw=0x%x arg=0x%x MSDC_CFG=0x%x SDC_CFG=0x%x SDC_STS=0x%x\n",
-            Private->Index, CommandBlk->CommandIndex, RawCmd, CommandBlk->CommandArgument,
-            MCfg, SCfg, SSts));
-  }
-
   // V168: bounded busy wait (upstream spun forever)
   IsBusy = TRUE;
   do
@@ -831,16 +810,15 @@ MsdcSendCmd (
   MsdcWrite (Private, SDC_CMD, RawCmd);
 
   Status = MsdcPollInterrupts (Private, MSDC_INT_CMDSTS, MSDC_INT_CMDRDY);
-  // V168: 璇婃柇鈥斺€旇疆璇㈢粨鏋滀笌鎺у埗鍣ㄧ姸鎬侊紝瓒呮椂/CRC 涓€鐪煎彲瑙?
-  {
-    UINT32 IntNow = 0, SSts = 0;
+  if (EFI_ERROR (Status)) {
+    UINT32 IntNow = 0, SSts = 0, MCfg = 0;
 
     MsdcRead (Private, MSDC_INT, &IntNow);
     MsdcRead (Private, SDC_STS, &SSts);
-    DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u CMD%u poll status=%r MSDC_INT=0x%x SDC_STS=0x%x\n",
-            Private->Index, CommandBlk->CommandIndex, Status, IntNow, SSts));
-  }
-  if (EFI_ERROR(Status)) {
+    MsdcRead (Private, MSDC_CFG, &MCfg);
+    DEBUG ((DEBUG_ERROR,
+            "MsdcDxe: MSDC%u CMD%u %r: MSDC_INT=0x%x SDC_STS=0x%x MSDC_CFG=0x%x\n",
+            Private->Index, CommandBlk->CommandIndex, Status, IntNow, SSts, MCfg));
     return Status;
   }
 
@@ -1444,21 +1422,15 @@ EmmcIdentification (
   }
 
   Ocr = 0;
-  // V168: 涓ゅ鏀瑰姩
-  //   1) CMD1 蹇呴』甯︾數鍘嬬獥鍙ｏ紙OCR bit23:0锛夈€傛棫浠ｇ爜鎶?Ocr=0 褰?VoltageWindow 浼犺繘鍘伙紝
-  //      瀹為檯鍙戝嚭鍘荤殑鏄?arg=0x40000000锛堝彧鏈?HCS锛屾病鏈夌數鍘嬩綅锛夛紝閮ㄥ垎 eMMC 浼氫竴鐩存姤 busy锛?
-  //   2) 杞鍔犱笂涓婇檺銆傛棫浠ｇ爜 `while ((Ocr & BIT31) == 0)` 娌℃湁瓒呮椂锛屽崱涓?ready 灏辨棤闄愬惊鐜?
-  //      锛堢湡鏈轰笂琛ㄧ幇涓烘棩蹇楅噷 CMD1 涓€鐩村埛灞忥級銆?
+
+  // V168: bounded CMD1 polling. Upstream looped forever when the card never clears
+  // its busy bit; the voltage window also has to be supplied (see the defines above).
   for (Attempt = 1; Attempt <= EMMC_OP_COND_MAX_TRIES; Attempt++) {
     Status = EMMCSendOpCond (PassThru, EMMC_OCR_VOLTAGE_WINDOW, TRUE, &Ocr);
     if (EFI_ERROR (Status)) {
       DEBUG ((DEBUG_ERROR, "MsdcDxe: EMMCSendOpCond failed with status %r\n", Status));
       return Status;
     }
-
-    DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u CMD1 try %u/%u OCR=0x%08x %s\n",
-            Private->Index, Attempt, EMMC_OP_COND_MAX_TRIES, Ocr,
-            (Ocr & BIT31) ? "READY" : "busy"));
 
     if ((Ocr & BIT31) != 0) {
       break;
@@ -1468,10 +1440,13 @@ EmmcIdentification (
   }
 
   if ((Ocr & BIT31) == 0) {
-    DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u CMD1 never became ready (OCR=0x%08x), giving up\n",
-            Private->Index, Ocr));
+    DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u eMMC CMD1 not ready after %u tries (OCR=0x%08x)\n",
+            Private->Index, EMMC_OP_COND_MAX_TRIES, Ocr));
     return EFI_TIMEOUT;
   }
+
+  DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u eMMC CMD1 ready after %u tries (OCR=0x%08x)\n",
+          Private->Index, Attempt, Ocr));
 
   Status = CardAllSendCid (PassThru);
   if (EFI_ERROR (Status)) {
@@ -1540,18 +1515,13 @@ SdCardIdentification (
   Xpc = TRUE;
   Hcs = TRUE;
 
-  // V168: 涓庡師 eMMC 鐨?CMD1 鍚屾牱鐨勪袱涓棶棰樷€斺€旇疆璇㈡病鏈変笂闄愶紝涓旀瘡杞笉鎵?OCR銆?
-  // 鐜板湪 100 娆?脳 10 ms 瓒呮椂杩斿洖锛屽苟閫愯疆鎵撳嵃 OCR 鐨?bit31锛坮eady 浣嶏級銆?
+  // V168: same treatment as CMD1 above -- bounded ACMD41 polling, quiet while busy.
   for (Attempt = 1; Attempt <= EMMC_OP_COND_MAX_TRIES; Attempt++) {
     Status = SdCardSendOpCond (PassThru, 0, Ocr, S18r, Xpc, Hcs, &Ocr);
     if (EFI_ERROR (Status)) {
       DEBUG ((DEBUG_ERROR, "MsdcDxe: SdCardSendOpCond failed with status %r\n", Status));
       return Status;
     }
-
-    DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u ACMD41 try %u/%u OCR=0x%08x %s\n",
-            Private->Index, Attempt, EMMC_OP_COND_MAX_TRIES, Ocr,
-            (Ocr & BIT31) ? "READY" : "busy"));
 
     if ((Ocr & BIT31) != 0) {
       break;
@@ -1561,10 +1531,13 @@ SdCardIdentification (
   }
 
   if ((Ocr & BIT31) == 0) {
-    DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u ACMD41 never became ready (OCR=0x%08x), giving up\n",
-            Private->Index, Ocr));
+    DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u SD ACMD41 not ready after %u tries (OCR=0x%08x)\n",
+            Private->Index, EMMC_OP_COND_MAX_TRIES, Ocr));
     return EFI_TIMEOUT;
   }
+
+  DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u SD ACMD41 ready after %u tries (OCR=0x%08x)\n",
+          Private->Index, Attempt, Ocr));
 
   Status = CardAllSendCid (PassThru);
   if (EFI_ERROR (Status)) {
