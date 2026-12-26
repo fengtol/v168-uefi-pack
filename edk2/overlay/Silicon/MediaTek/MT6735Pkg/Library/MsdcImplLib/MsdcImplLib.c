@@ -168,6 +168,9 @@
 #define PMIC_REG_VMCH             "ldo_vmch"   // SD card VDD (2.9/3.0/3.3 V)
 #define PMIC_REG_VMC              "ldo_vmc"    // SD I/O rail (1.8/2.9/3.0/3.3 V)
 #define SD_IO_VOLTAGE_UV          3300000      // default speed / high speed signalling
+// V168: eMMC VCC rail (vemc) and the MSDC0 clock mux value used by ClockControl().
+#define VEMC_VOLTAGE_UV           3000000
+#define MSDC30_0_SEL_MSDCPLL_D2   2            // CLK_CFG_3[3:0] = 2 -> msdcpll_d2, 400 MHz
 
 //
 // mt6735_compat (linux drivers/mmc/host/mtk-sd.c) mapped onto
@@ -482,6 +485,10 @@ ClockControl (
     Reg &= ~GateBit;
     if (Index == 1) {
       Reg = (Reg & ~CLK_CFG_3_MSDC30_1_SEL) | (MSDC30_1_SEL_MSDCPLL_D4 << 8);
+    } else {
+      // V168: pin MSDC0 to msdcpll_d2 (400 MHz), the LK default, instead of trusting
+      // whatever mux value we inherit. MsdcSetMclk() then divides from a known rate.
+      Reg = (Reg & ~CLK_CFG_3_MSDC30_0_SEL) | MSDC30_0_SEL_MSDCPLL_D2;
     }
 
     MmioWrite32 (MT6735_TOPCKGEN_BASE + CLK_CFG_3, Reg);
@@ -619,6 +626,15 @@ PowerControl (
   }
 
   if (Index == 0) {
+    if (Enable) {
+      // V168: eMMC VCC also needs a voltage, not just an enable (the SD rails below
+      // already do this). 3.0 V is the JEDEC default and what LK leaves configured.
+      Status = mPmic->RegulatorSetVoltage (PMIC_REG_VEMC, VEMC_VOLTAGE_UV);
+      if (EFI_ERROR (Status)) {
+        DEBUG ((DEBUG_ERROR, "MsdcImplLib: %a voltage failed: %r\n", PMIC_REG_VEMC, Status));
+      }
+    }
+
     Status = mPmic->RegulatorSetEnable (PMIC_REG_VEMC, Enable);
     if (EFI_ERROR (Status)) {
       DEBUG ((DEBUG_ERROR, "MsdcImplLib: %a %a failed: %r\n", PMIC_REG_VEMC, Enable ? "on" : "off", Status));

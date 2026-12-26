@@ -361,7 +361,11 @@ MsdcSetMclk (
   UINTN SourceClock;
   UINT32 Div, Mode;
   UINT32 Tries = MSDC_HW_POLL_MAX_TRIES; // V168
-  GetSourceClockRate (Private->Index, &SourceClock);
+  // V168: use known source rates instead of decoding topckgen. ClockControl() keeps
+  // MSDC0 on msdcpll_d2 (400 MHz) and forces MSDC1 to msdcpll_d4 (200 MHz); decoding the
+  // same CLK_CFG_3 value gave 800 MHz for MSDC0 and 400 MHz for MSDC1, i.e. the divider
+  // was computed from a rate the hardware never ran at.
+  SourceClock = (Private->Index == 0) ? 400000000U : 200000000U;
 
   if (Hz >= SourceClock) {
     // Ignore divisor
@@ -867,8 +871,9 @@ VOID MsdcInit (
   // Configure to SD/MMC mode, Clock free running, PIO mode
   MsdcSetBits (Private, MSDC_CFG, MSDC_CFG_MODE | MSDC_CFG_CCKPD | MSDC_CFG_PIO);
 
-  // SW Reset
-  MsdcReset (Private);
+  // V168: no MSDC_CFG_RST here. LK already initialised this controller (it boots Android
+  // from the same eMMC); a full reset drops that state and the card stops answering.
+  // Only the FIFO is flushed and the bits we actually need are programmed.
 
   // Clear FIFO
   MsdcClearFifo (Private);
@@ -1418,6 +1423,7 @@ EmmcIdentification (
   MicroSecondDelay (20000);
   DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u (eMMC) set clock\n", Private->Index));
   MsdcSetMclk (Private, 400000);
+  MicroSecondDelay (2000); // V168: >=74 clocks + 1 ms before the first command
   DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u (eMMC) card reset (CMD0)\n", Private->Index));
 
   Status = CardReset (PassThru);
@@ -1494,6 +1500,7 @@ SdCardIdentification (
   MicroSecondDelay (20000);
   DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u (SD) set clock\n", Private->Index));
   MsdcSetMclk (Private, 400000);
+  MicroSecondDelay (2000); // V168: same warm-up as the eMMC path
   DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u (SD) card reset (CMD0)\n", Private->Index));
 
   Status = CardReset (PassThru);
