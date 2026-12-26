@@ -1,0 +1,12 @@
+# gitleaks 配置：默认规则 + 少量白名单（自检脚本里的正则字面量、上游文档示例）
+title = "v168-uefi-pack"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "本仓库自带的正则字面量与上游文档示例"
+paths = [
+  '''\.githooks/pre-commit''',
+  '''docs/''',
+]
