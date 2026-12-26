@@ -145,7 +145,16 @@ MsdcPassThru (
 
   Private = MSDC_PRIVATE_FROM_THIS (This);
 
+  // V168: 诊断——每条命令进出各打一行，卡死时能定位到具体是哪条命令、参数是什么
+  DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u CMD%u enter (arg=0x%x type=%u rsp=%u)\n",
+          Private->Index, Packet->SdMmcCmdBlk->CommandIndex,
+          Packet->SdMmcCmdBlk->CommandArgument, Packet->SdMmcCmdBlk->CommandType,
+          Packet->SdMmcCmdBlk->ResponseType));
+
   Status = MsdcSendCmd(Private, Packet);
+
+  DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u CMD%u exit status=%r\n",
+          Private->Index, Packet->SdMmcCmdBlk->CommandIndex, Status));
 
   // V168: the command is always completed synchronously, but the UEFI spec
   // requires the caller's Event to be signalled when it supplied one. The
@@ -254,11 +263,16 @@ MsdcReset (
   UINT32 Reg;
   UINT32 Tries = MSDC_HW_POLL_MAX_TRIES; // V168
   MsdcSetBits (Private, MSDC_CFG, MSDC_CFG_RST);
+  // V168: 诊断——复位是 CMD0 之前的第一步，卡住时用来区分「写不进寄存器」还是「复位不完成」
+  MsdcRead (Private, MSDC_CFG, &Reg);
+  DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u reset start (MSDC_CFG=0x%x)\n", Private->Index, Reg));
   do
   {
     MsdcRead (Private, MSDC_CFG, &Reg);
     MicroSecondDelay (MSDC_POLL_DELAY_US); // V168
   } while ((Reg & MSDC_CFG_RST) && --Tries != 0); // V168: bounded
+  DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u reset done (MSDC_CFG=0x%x, tries left %u%s)\n",
+          Private->Index, Reg, Tries, (Reg & MSDC_CFG_RST) ? ", STILL SET" : ""));
 }
 
 VOID
@@ -392,6 +406,16 @@ MsdcSetMclk (
   // Reenable clock
   MsdcSetBits (Private, MSDC_CFG, MSDC_CFG_CCKPD);
 
+  // V168: 诊断——确认时钟真的开出来了（CCKSB 置位、CCKPD 已清）
+  {
+    UINT32 CfgNow = 0;
+
+    MsdcRead (Private, MSDC_CFG, &CfgNow);
+    DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u clk applied (MSDC_CFG=0x%x, CCKSB=%u, CCKPD=%u)\n",
+            Private->Index, CfgNow,
+            (CfgNow & MSDC_CFG_CCKSB) ? 1 : 0, (CfgNow & MSDC_CFG_CCKPD) ? 1 : 0));
+  }
+
   // Needed because clock has been changed
   MsdcSetTimeout (Private);
 }
@@ -462,7 +486,8 @@ MsdcPollInterrupts (
     }
     // V168: bounded instead of forever (no delay, as upstream)
     if (MsdcTimedOut (Start, MSDC_CMD_TIMEOUT_US)) {
-      DEBUG ((DEBUG_ERROR, "MsdcDxe: Interrupt poll timed out (expected 0x%x)\n", ExpectedInterrupts));
+      DEBUG ((DEBUG_ERROR, "MsdcDxe: Interrupt poll timed out (expected 0x%x, got 0x%x)\n",
+              ExpectedInterrupts, IntStatus));
       return EFI_TIMEOUT;
     }
   }
@@ -762,6 +787,19 @@ MsdcSendCmd (
     MsdcWrite (Private, SDC_BLK_NUM, BlkLen);
   }
 
+  // V168: 诊断——发命令前把关键寄存器打出来（控制器是否已退出复位、时钟/位宽/超时是否就位）
+  {
+    UINT32 MCfg = 0, SCfg = 0, SSts = 0;
+
+    MsdcRead (Private, MSDC_CFG, &MCfg);
+    MsdcRead (Private, SDC_CFG, &SCfg);
+    MsdcRead (Private, SDC_STS, &SSts);
+    DEBUG ((DEBUG_ERROR,
+            "MsdcDxe: MSDC%u CMD%u raw=0x%x arg=0x%x MSDC_CFG=0x%x SDC_CFG=0x%x SDC_STS=0x%x\n",
+            Private->Index, CommandBlk->CommandIndex, RawCmd, CommandBlk->CommandArgument,
+            MCfg, SCfg, SSts));
+  }
+
   // V168: bounded busy wait (upstream spun forever)
   IsBusy = TRUE;
   do
@@ -786,6 +824,15 @@ MsdcSendCmd (
   MsdcWrite (Private, SDC_CMD, RawCmd);
 
   Status = MsdcPollInterrupts (Private, MSDC_INT_CMDSTS, MSDC_INT_CMDRDY);
+  // V168: 诊断——轮询结果与控制器状态，超时/CRC 一眼可见
+  {
+    UINT32 IntNow = 0, SSts = 0;
+
+    MsdcRead (Private, MSDC_INT, &IntNow);
+    MsdcRead (Private, SDC_STS, &SSts);
+    DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u CMD%u poll status=%r MSDC_INT=0x%x SDC_STS=0x%x\n",
+            Private->Index, CommandBlk->CommandIndex, Status, IntNow, SSts));
+  }
   if (EFI_ERROR(Status)) {
     return Status;
   }
