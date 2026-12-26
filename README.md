@@ -1,4 +1,4 @@
-﻿# v168-uefi-pack — V168 (MT6735/MT6737T) UEFI 打包流水线（复制件）
+# v168-uefi-pack — V168 (MT6735/MT6737T) UEFI 打包流水线（复制件）
 
 从 [`kesry-mobile/v168-ci`](https://github.com/kesry-mobile/v168-ci) 与
 [`kesry-mobile/edk2`](https://github.com/kesry-mobile/edk2) 抽出**只与 UEFI（EDK2）相关**的部分，
@@ -19,7 +19,8 @@ edk2/                          # V168 自己的 EDK2 代码（不含上游，构
   tools/prepare.py                      取上游 Mu-Silicium + 叠 overlay
   tools/bootimg.py                      打包 boot-uefi-v168.img 并自检（含 LK 找设备树算法）
   tools/mkesp.sh, grub-standalone.cfg   ESP 镜像（GRUB standalone + 内核 + dtb）
-tools/fetch-kernel-build.py    # 从 kesry-mobile/kernel 的 Actions 取 Image + v168.dtb
+assets/kernel/{Image,v168.dtb}    # 钉住的内核产物（ESP 用，来自 7.0.10 线 build run 51335429738）
+tools/fetch-kernel-build.py    # 上游用它取内核；本仓库已改为 assets/kernel/，保留供参考
 tools/mkrelease.py             # 组装安装包
 docs/9-edk2-mt6735-community-research.md   # 选型与验收标准
 docs/10-edk2-port.md                       # 启动链、内存布局、驱动清单、里程碑
@@ -37,14 +38,21 @@ docs/11-uefi-install.md                    # 安装与回退步骤
 触发：`workflow_dispatch`，输入 `edk2_branch`（默认 main）、`target`（DEBUG/RELEASE）、`use_proxy`、
 `kernel_branch`（默认 `v168-7.0.10`）；另外 push 到 main 且改动本 workflow 或 `tools/fetch-kernel-build.py` 时自动跑。
 
-## 直接用之前要改的三处
+## 与上游工作流的区别（本仓库已自包含，不需要改任何仓库地址）
 
-1. `env.EDK2_REPO`（当前 `kesry-mobile/edk2`）→ 你自己的 fork；
-2. `tools/fetch-kernel-build.py` 里取内核的仓库（当前 `kesry-mobile/kernel`，内核分支 `v168-7.0.10`）
-   —— 这个仓库很大（十万级文件），不 fork 就没法出 ESP 镜像；
-3. `release` job 用 `docs/` 目录打安装包，本仓库已带 `docs/9/10/11`。
+上游 `kesry-mobile/v168-ci` 的 `edk2.yml` 会 clone `kesry-mobile/edk2`、并从 `kesry-mobile/kernel` 的
+Actions artifact 取内核；本仓库把这两处都内置了：
 
-其余依赖默认 `GITHUB_TOKEN` 即可（读 artifact、上传 artifact）。
+| 上游依赖 | 本仓库做法 |
+|---|---|
+`kesry-mobile/edk2`（源码） | 直接使用仓库内的 `edk2/`（overlay + shim + tools），`prepare.py` 仍在构建时拉上游 Mu-Silicium |
+`kesry-mobile/kernel` 的 `v168-build` artifact（`Image` + `v168.dtb`） | 钉在 `assets/kernel/`：`Image` 18,212,872 B（sha256 `1a01e590…`）、`v168.dtb` 28,803 B（sha256 `0f7090ec…`），来自 7.0.10 线 build run 51335429738 |
+`docs/` 里的安装文档 | 本仓库自带 `docs/9/10/11`，`tools/mkrelease.py` 按文件名 `11-uefi-install.md`、`10-edk2-port.md` 取用 |
+
+其余依赖走默认 `GITHUB_TOKEN`（上传/读取本仓库 artifact）即可。想换内核，直接替换 `assets/kernel/` 下两个文件后 push。
+
+触发方式：`Actions → edk2 → Run workflow`（`target` 可选 DEBUG/RELEASE）；改动本 workflow、`edk2/**`、
+`assets/kernel/**`、`tools/mkrelease.py` 或两个 doc 时，push 到 main 也会自动跑。
 
 ## 本地构建（不上 CI）
 

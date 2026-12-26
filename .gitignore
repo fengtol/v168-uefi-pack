@@ -1,4 +1,4 @@
-﻿# ===== 凭据与私钥：一律不入库 =====
+# ===== 凭据与私钥：一律不入库 =====
 id_rsa* id_ed25519* id_ecdsa* id_dsa* id_fengtol* id_wzwcc*
 *.pem *.key *.p12 *.pfx *.ppk *.kdbx
 .env .env.*
@@ -12,3 +12,4 @@ edk2/work/ edk2/Build/
 *.img *.simg *.fd *.cpio.gz *.dtb *.log
 # ===== 本地临时 =====
 *.bak *.orig *.rej ~$*
+!assets/kernel/

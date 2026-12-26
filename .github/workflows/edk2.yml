@@ -1,60 +1,42 @@
-# V168 的 UEFI（EDK2）构建工作流：从 kesry-mobile/edk2 出 boot-uefi-v168.img
+# V168 的 UEFI（EDK2）构建工作流 —— 自包含版
 #
-# 源码不在本仓库：edk2 仓库只放 V168 自己的代码（overlay/ + shim/ + tools/），
-# 构建时由 edk2/tools/prepare.py 取出固定的上游（Project-Silicium/Mu-Silicium，
-# 见 edk2 仓库的 UPSTREAM.toml）、初始化子模块、把 overlay 叠上去，再用上游的
-# build_uefi.py 编译。设计见 v168-ci/docs/10-edk2-port.md。
+# 与上游 kesry-mobile/v168-ci 的区别：不再克隆 kesry-mobile/edk2，
+# 直接使用本仓库里的 edk2/（V168 自己的 overlay + shim + tools）；
+# ESP 用的内核与设备树用本仓库 assets/kernel/ 里钉好的产物，不依赖其它仓库的 artifact。
 #
-# 产物（artifact `v168-uefi`）：
-#   boot-uefi-v168.img   刷进 boot 分区或 `fastboot boot` 的镜像（kernel 段 = 入口 shim + 固件卷）
-#   SILICIUM_UEFI.fd     固件卷
-#   V168BootShim.bin     32 位入口 shim（一页）
-#   boot-info.json、build-info.txt、SHA256SUMS、edk2-build.log
-# 产物（artifact `v168-esp`）：
-#   esp-v168.img         ESP 分区镜像（FAT32）：GRUB standalone + v168.dtb + 主线内核 Image，
-#                        刷到 partlabel 为 esp 的分区（p23）；由 UEFI 引导 Debian 13
-# 产物（artifact `v168-uefi-release`）：
-#   v168-uefi-<edk2短哈希>.zip  安装包：上面两个镜像 + 安装文档 + SHA256SUMS + 版本信息，
-#                        别人按文档就能安装
+# 产物：
+#   v168-uefi          boot-uefi-v168.img / SILICIUM_UEFI.fd / V168BootShim.bin / boot-info.json / build-info.txt
+#   v168-esp           esp-v168.img（FAT32：GRUB standalone + v168.dtb + Image）
+#   v168-uefi-release  v168-uefi-<短哈希>.zip 安装包
 #
-# 输入（workflow_dispatch）：
-#   edk2_branch  edk2 仓库分支（默认 main）
-#   target       DEBUG（屏幕和 ramoops 出日志）或 RELEASE
-#   use_proxy    克隆 edk2 仓库和上游源码是否走 gh-proxy
+# 手动触发：Actions → edk2 → Run workflow（可选 target=DEBUG/RELEASE）
 
 name: edk2
 
 on:
   workflow_dispatch:
     inputs:
-      edk2_branch:
-        description: 'edk2 仓库分支'
-        required: false
-        default: 'main'
       target:
         description: '构建类型（DEBUG 带屏幕与持久日志）'
         type: choice
         options: [DEBUG, RELEASE]
         default: DEBUG
       use_proxy:
-        description: '经 gh-proxy 克隆 edk2 仓库与上游源码'
+        description: '取上游 Mu-Silicium 时经 gh-proxy'
         type: boolean
         default: true
-      kernel_branch:
-        description: 'ESP 里的内核和设备树取自哪个内核分支（当前固定 7.0.10，后续看情况再迁移）'
-        required: false
-        default: 'v168-7.0.10'
   push:
     branches: [main]
     paths:
       - '.github/workflows/edk2.yml'
-      - 'tools/fetch-kernel-build.py'   # 两个 job 都靠它取内核产物
+      - 'edk2/**'
+      - 'assets/kernel/**'
+      - 'tools/mkrelease.py'
+      - 'docs/10-edk2-port.md'
+      - 'docs/11-uefi-install.md'
 
 env:
-  EDK2_REPO: kesry-mobile/edk2
-  EDK2_BRANCH: ${{ inputs.edk2_branch || 'main' }}
   TARGET: ${{ inputs.target || 'DEBUG' }}
-  KERNEL_BRANCH: ${{ inputs.kernel_branch || 'v168-7.0.10' }}
   PROXY: 'https://gh-proxy.com/https://github.com/'
 
 concurrency:
@@ -67,7 +49,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
-      - name: 检出 v168-ci
+      - name: 检出仓库
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
@@ -80,13 +62,10 @@ jobs:
             -e 's|https?://[a-z0-9.-]*security\.ubuntu\.com|http://security.ubuntu.com|g' \
             /etc/apt/sources.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
           APT_OPTS="-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
-          timeout 600 sudo apt-get update $APT_OPTS || echo "::warning::apt-get update 报错，继续尝试安装"
-          # 与上游 Mu-Silicium 的 setup_env.sh（apt）保持一致，去掉 mono：
-          # 它只用来让 stuart_setup 跑 NuGet 取 nasm，AArch64 构建用不上，而安装它要十多分钟
-          # 镜像源偶发超时（exit 124），重试三次
+          timeout 600 sudo apt-get update $APT_OPTS || echo "::warning::apt-get update 报错，继续"
           for attempt in 1 2 3; do
             if timeout 900 sudo apt-get install -y --no-install-recommends $APT_OPTS \
-            build-essential lld uuid-dev nasm gcc-aarch64-linux-gnu ca-certificates gnupg \
+              build-essential lld uuid-dev nasm gcc-aarch64-linux-gnu ca-certificates gnupg \
               python3 python3-git python3-pip gettext locales git clang llvm curl; then
               break
             fi
@@ -96,36 +75,12 @@ jobs:
           done
           clang --version | head -1
           aarch64-linux-gnu-gcc --version | head -1
-          python3 --version
 
-      - name: 克隆 edk2 仓库
-        id: edk2
+      - name: 准备构建树（取上游 Mu-Silicium + 叠 overlay）
         env:
           USE_PROXY: ${{ github.event_name != 'workflow_dispatch' || inputs.use_proxy }}
         run: |
           set -euo pipefail
-          BRANCH="$EDK2_BRANCH"
-          DIRECT="https://github.com/${EDK2_REPO}.git"
-          PROXY="${PROXY}${EDK2_REPO}.git"
-          clone() { git clone --depth=1 --single-branch --branch "$BRANCH" "$1" edk2; }
-          if [ "${USE_PROXY:-true}" = "true" ]; then
-            echo "经 gh-proxy 克隆分支 $BRANCH：$PROXY"
-            clone "$PROXY" || { echo "::warning::gh-proxy 克隆失败，回退直连 GitHub"; rm -rf edk2; clone "$DIRECT"; }
-          else
-            echo "直连克隆分支 $BRANCH：$DIRECT"
-            clone "$DIRECT" || { echo "::warning::直连克隆失败，回退 gh-proxy"; rm -rf edk2; clone "$PROXY"; }
-          fi
-          SHA=$(git -C edk2 rev-parse HEAD)
-          echo "edk2 提交：$SHA"
-          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
-          echo "short=${SHA:0:7}" >> "$GITHUB_OUTPUT"
-
-      - name: 准备构建树（上游 + 子模块 + overlay）
-        env:
-          USE_PROXY: ${{ github.event_name != 'workflow_dispatch' || inputs.use_proxy }}
-        run: |
-          set -euo pipefail
-          # prepare.py 自己先直连、失败再走代理
           python3 edk2/tools/prepare.py --work edk2/work --proxy "$PROXY"
           git -C edk2/work/Mu-Silicium log -1 --format='上游提交：%H %cd'
 
@@ -134,7 +89,6 @@ jobs:
           set -euo pipefail
           export CLANGPDB_AARCH64_PREFIX=aarch64-linux-gnu-
           python3 -m pip install --break-system-packages -q -r edk2/work/Mu-Silicium/pip-requirements.txt
-          # 用仓库里的脚本冒充 mono：stuart_setup 取 NuGet 依赖（mu_nasm）时不需要真的装 mono
           mkdir -p "$HOME/.local/bin"
           cp edk2/tools/nuget-shim/mono "$HOME/.local/bin/mono"
           chmod +x "$HOME/.local/bin/mono"
@@ -143,41 +97,26 @@ jobs:
           python3 build_uefi.py -d v168 -r "$TARGET" 2>&1 | tee "$GITHUB_WORKSPACE/edk2-build.log"
           test -f "Build/v168Pkg/${TARGET}_CLANGPDB/FV/SILICIUM_UEFI.fd"
           ls -la "Build/v168Pkg/${TARGET}_CLANGPDB/FV/"
-          cat /tmp/nuget-shim.log 2>/dev/null || true
 
       - name: 编译入口 shim
-        run: |
-          set -euo pipefail
-          make -C edk2/shim
-
-      - name: 取设备树（打包时 LK 要求镜像里带一个）
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          # 原厂 LK 按 ARM zImage 格式找设备树（见 edk2/tools/bootimg.py 里的说明）。
-          # 设备树来自指定内核分支最近一次成功的构建（v168-build 产物），与 ESP 镜像里的同一份。
-          python3 tools/fetch-kernel-build.py --repo "${{ github.repository }}" \
-            --kernel-repo kesry-mobile/kernel --branch "$KERNEL_BRANCH" --dest kbin
-          ls -la kbin/out/v168.dtb
-          test -f kbin/out/v168.dtb
+        run: make -C edk2/shim
 
       - name: 打包并自检
         run: |
           set -euo pipefail
           FD="edk2/work/Mu-Silicium/Build/v168Pkg/${TARGET}_CLANGPDB/FV/SILICIUM_UEFI.fd"
           python3 edk2/tools/bootimg.py pack --shim edk2/shim/V168BootShim.bin --fd "$FD" \
-            --dtb kbin/out/v168.dtb --out out/boot-uefi-v168.img
+            --dtb assets/kernel/v168.dtb --out out/boot-uefi-v168.img
           python3 edk2/tools/bootimg.py check --image out/boot-uefi-v168.img --outdir out
-          # 自检里包括「按 LK 的算法能找到设备树」；这里再打印出来，日志里一眼能看到
           grep -E '"dtb_offset"|"dtb_size"' out/boot-info.json
           cp "$FD" out/SILICIUM_UEFI.fd
           cp edk2/shim/V168BootShim.bin out/V168BootShim.bin
           cp "$GITHUB_WORKSPACE/edk2-build.log" out/edk2-build.log
           {
-            echo "edk2:    ${{ steps.edk2.outputs.sha }}"
+            echo "edk2:    local overlay ($(git rev-parse --short HEAD))"
             echo "target:  $TARGET"
             echo "upstream: $(git -C edk2/work/Mu-Silicium rev-parse HEAD) (Project-Silicium/Mu-Silicium)"
+            echo "dtb:     assets/kernel/v168.dtb ($(sha256sum assets/kernel/v168.dtb | cut -c1-16))"
             echo "run:     ${{ github.run_id }}"
             date -u +"built:   %Y-%m-%dT%H:%M:%SZ"
           } > out/build-info.txt
@@ -206,12 +145,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - name: 检出 v168-ci
+      - name: 检出仓库
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
-      - name: 安装构建依赖
+      - name: 安装构建依赖（含 Debian 的 arm64 GRUB）
         run: |
           set -euo pipefail
           sudo sed -i -E \
@@ -219,44 +158,20 @@ jobs:
             -e 's|https?://[a-z0-9.-]*security\.ubuntu\.com|http://security.ubuntu.com|g' \
             /etc/apt/sources.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
           APT_OPTS="-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
-          timeout 600 sudo apt-get update $APT_OPTS || echo "::warning::apt-get update 报错，继续尝试安装"
-          # 镜像源偶发超时（exit 124），重试三次
+          timeout 600 sudo apt-get update $APT_OPTS || echo "::warning::apt-get update 报错，继续"
           for attempt in 1 2 3; do
             if timeout 900 sudo apt-get install -y --no-install-recommends $APT_OPTS \
               grub-common mtools dosfstools; then
               break
             fi
             if [ "$attempt" = 3 ]; then exit 124; fi
-            echo "::warning::apt-get install 第 $attempt 次失败，重试"
             sleep 20
-          done          # arm64 的 GRUB EFI 二进制和模块：Ubuntu 的默认源里没有 grub-efi-arm64-bin，
-          # 直接取 Debian trixie 的包解到 /opt（在 x86_64 主机上就能生成 BOOTAA64.EFI）
-          mkdir -p /opt/grub-arm64 && cd /opt/grub-arm64
-          for deb in \
-            pool/main/g/grub2/grub-efi-arm64-bin_2.12-9+deb13u4_arm64.deb; do
-            curl -sS -L -o "$(basename "$deb")" "https://deb.debian.org/debian/$deb"
-            dpkg-deb -x "$(basename "$deb")" root
           done
+          mkdir -p /opt/grub-arm64 && cd /opt/grub-arm64
+          curl -sS -L -o grub-efi-arm64-bin.deb \
+            "https://deb.debian.org/debian/pool/main/g/grub2/grub-efi-arm64-bin_2.12-9+deb13u4_arm64.deb"
+          dpkg-deb -x grub-efi-arm64-bin.deb root
           ls root/usr/lib/grub/arm64-efi/fdt.mod root/usr/lib/grub/arm64-efi/ext2.mod root/usr/lib/grub/arm64-efi/linux.mod
-          grub-mkstandalone --version
-
-      - name: 取内核与设备树（v168-build artifact）
-        id: kernel
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          # 内核 Image + v168.dtb，来自指定内核分支最近一次成功的构建
-          LINE=$(python3 tools/fetch-kernel-build.py --repo "${{ github.repository }}" \
-            --kernel-repo kesry-mobile/kernel --branch "$KERNEL_BRANCH" --dest esp-in)
-          echo "$LINE"
-          echo "run=$(echo "$LINE" | sed -n 's/^kernel build run: \([0-9]*\).*/\1/p')" >> "$GITHUB_OUTPUT"
-          ls -la esp-in/out/Image esp-in/out/v168.dtb
-
-      - name: 克隆 edk2 仓库（取打包脚本和 GRUB 配置）
-        run: |
-          set -euo pipefail
-          git clone --depth=1 "${PROXY}${EDK2_REPO}.git" edk2 || git clone --depth=1 "https://github.com/${EDK2_REPO}.git" edk2
 
       - name: 生成 ESP 镜像
         env:
@@ -264,14 +179,16 @@ jobs:
         run: |
           set -euo pipefail
           bash edk2/tools/mkesp.sh --grub-standalone edk2/tools/grub-standalone.cfg \
-            --dtb esp-in/out/v168.dtb --kernel esp-in/out/Image --out out/esp-v168.img --size-mib 64
+            --dtb assets/kernel/v168.dtb --kernel assets/kernel/Image \
+            --out out/esp-v168.img --size-mib 64
           {
-            echo "edk2:    $(git -C edk2 rev-parse HEAD)"
-            echo "kernel:  build run ${{ steps.kernel.outputs.run }}"
+            echo "edk2:    local overlay ($(git rev-parse --short HEAD))"
+            echo "kernel:  assets/kernel/Image ($(sha256sum assets/kernel/Image | cut -c1-16))"
+            echo "dtb:     assets/kernel/v168.dtb ($(sha256sum assets/kernel/v168.dtb | cut -c1-16))"
             date -u +"built:   %Y-%m-%dT%H:%M:%SZ"
           } > out/esp-info.txt
           (cd out && sha256sum esp-v168.img > SHA256SUMS)
-          cat out/SHA256SUMS
+          cat out/esp-info.txt out/SHA256SUMS
 
       - name: 上传 artifact v168-esp
         uses: actions/upload-artifact@v4
@@ -286,12 +203,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - name: 检出 v168-ci（取安装文档）
+      - name: 检出仓库（取安装文档与打包脚本）
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
-      - name: 取两个镜像
+      - name: 取两个 artifact
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
