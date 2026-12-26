@@ -1564,6 +1564,43 @@ SdCardIdentification (
   return Status;
 }
 
+//
+// V168: storage result summary.
+// The BDS phase clears the console, so the per-controller outcome would otherwise be lost.
+// Collect one short token per host, print it once after detection, and print it again from a
+// one-shot 3 s timer so the line survives the console clear and shows up on the screen shot.
+//
+STATIC CHAR8  mMsdcSummary[96] = { 0 };
+STATIC UINTN  mMsdcSummaryLen = 0;
+
+STATIC
+VOID
+MsdcSummaryAppend (
+  IN UINTN        Host,
+  IN CONST CHAR8  *What
+  )
+{
+  if (mMsdcSummaryLen >= sizeof (mMsdcSummary)) {
+    return;
+  }
+  AsciiSPrint (&mMsdcSummary[mMsdcSummaryLen], sizeof (mMsdcSummary) - mMsdcSummaryLen,
+               "h%u=%a ", Host, What);
+  mMsdcSummaryLen = AsciiStrLen (mMsdcSummary);
+}
+
+STATIC
+VOID
+EFIAPI
+MsdcSummaryTimer (
+  IN EFI_EVENT Event,
+  IN VOID      *Context
+  )
+{
+  gBS->SetTimer (Event, TimerCancel, 0);
+  gBS->CloseEvent (Event);
+  DEBUG ((DEBUG_ERROR, "MsdcDxe: storage summary: %a\n", mMsdcSummary));
+}
+
 CARD_DETECT_ROUTINE CardDetectRoutineTable[] = {
   EmmcIdentification,
   SdCardIdentification,
@@ -1581,6 +1618,9 @@ InitMsdc (
   CARD_DETECT_ROUTINE *Routine;
   EFI_MEMORY_REGION_DESCRIPTOR Region;
   CHAR8 MsdcName[11];
+
+  mMsdcSummary[0] = '\0';
+  mMsdcSummaryLen = 0;
 
   if (gPlatformInfo.NumberOfHosts == 0) {
     return EFI_UNSUPPORTED;
@@ -1643,11 +1683,14 @@ InitMsdc (
 
     if (EFI_ERROR(Status)) {
       DEBUG ((DEBUG_ERROR, "MsdcDxe: Failed to detect card! %r\n", Status));
+      MsdcSummaryAppend (i, "none");
       Status = EFI_SUCCESS;
       FreePool (Private);
       FreePool (DevicePath);
       continue;
     }
+
+    MsdcSummaryAppend (i, Private->SdInfo.CardType == EmmcCard ? "eMMC" : "SD");
 
     Status = gBS->InstallMultipleProtocolInterfaces (
                     &Private->ControllerHandle,
@@ -1659,6 +1702,15 @@ InitMsdc (
       FreePool (DevicePath);
       FreePool (Private);
       continue;
+    }
+  }
+
+  if (mMsdcSummaryLen > 0) {
+    EFI_EVENT TimerEvent;
+
+    DEBUG ((DEBUG_ERROR, "MsdcDxe: storage summary: %a\n", mMsdcSummary));
+    if (!EFI_ERROR (gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, MsdcSummaryTimer, NULL, &TimerEvent))) {
+      gBS->SetTimer (TimerEvent, TimerRelative, 30000000ULL); // 3 s
     }
   }
 
