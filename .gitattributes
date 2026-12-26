@@ -1,0 +1,6 @@
+﻿# 源码/脚本一律 LF，Windows 检出也不要改成 CRLF（CI 在 Linux 上执行）
+* text=auto eol=lf
+*.img binary
+*.simg binary
+*.fd  binary
+*.bin binary

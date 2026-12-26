@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""代替 mono 跑 NuGet 的最小脚本（只在 CI 的 Linux 构建机上用）。
+
+背景：edk2-pytool-extensions 的 stuart_setup / stuart_update 在 Linux 上用
+`mono NuGet.exe install ...` 取外部依赖（Mu 的 BaseTools/Bin/nasm_ext_dep.yaml 声明了
+`mu_nasm`，源是 Project Mu 在 Azure Artifacts 上的公开源）。装 mono 要十多分钟，而
+AArch64 固件根本不用 nasm。本脚本放在 PATH 里冒充 mono：识别 pytool-extensions 会用到的
+两条 NuGet 命令，用 Python 直接下载 .nupkg 并解压到 NuGet 会放的位置；状态文件仍由
+pytool-extensions 自己维护（见 edk2-pytool-extensions 的
+edk2toolext/environment/extdeptypes/nuget_dependency.py）。
+
+调用形式（NugetDependency._attempt_nuget_install / _fetch_from_nuget_cache）：
+    mono <NuGet.exe> locals global-packages -list
+    mono <NuGet.exe> install <id> -Source <src> -ExcludeVersion [-NonInteractive]
+                     -Version <ver> -Verbosity detailed -OutputDirectory "<dir>"
+"""
+
+import json
+import os
+import sys
+import tempfile
+import traceback
+import urllib.request
+import zipfile
+
+
+def log(message: str) -> None:
+    """pytool-extensions 会把这条命令的输出收走，所以同时写进 /tmp/nuget-shim.log，便于排查。"""
+    print(f"nuget-shim: {message}", file=sys.stderr, flush=True)
+    try:
+        with open("/tmp/nuget-shim.log", "a") as handle:
+            handle.write(f"{message}\n")
+    except OSError:
+        pass
+
+
+def fail(message: str) -> None:
+    log(message)
+    sys.exit(1)
+
+
+def option(args: list[str], name: str) -> str:
+    try:
+        value = args[args.index(name) + 1]
+    except (ValueError, IndexError):
+        fail(f"缺少参数 {name}")
+    return value.strip('"')
+
+
+def download_base(source: str) -> str:
+    """从 v3 源的 index.json 里取 PackageBaseAddress（Azure Artifacts 叫 flat2，nuget.org 叫 flatcontainer）。"""
+    source = source.rstrip("/")
+    if not source.endswith("index.json"):
+        return f"{source}/package"  # v2 源：<source>/package/<id>/<version>
+
+    with urllib.request.urlopen(source) as response:
+        index = json.load(response)
+    for resource in index.get("resources", []):
+        if str(resource.get("@type", "")).startswith("PackageBaseAddress"):
+            return resource["@id"]
+    fail(f"{source} 里没有 PackageBaseAddress 资源")
+
+
+def package_url(base: str, package: str, version: str) -> str:
+    base = base.rstrip("/")
+    if base.endswith("/package"):
+        return f"{base}/{package}/{version}"
+    return f"{base}/{package.lower()}/{version}/{package.lower()}.{version}.nupkg"
+
+
+def main() -> int:
+    if len(sys.argv) < 3:
+        fail("用法：mono <NuGet.exe> <子命令> ...")
+
+    args = sys.argv[2:]
+
+    if args[0] == "locals":
+        # 报告一个不存在的全局缓存目录，让 pytool-extensions 走正常的下载路径
+        print("global-packages: /nonexistent-nuget-global-packages")
+        return 0
+
+    if args[0] != "install":
+        fail(f"不支持的子命令：{args[0]}")
+
+    package = args[1]
+    source = option(args, "-Source")
+    version = option(args, "-Version")
+    output = option(args, "-OutputDirectory")
+    target = os.path.join(output, package)  # -ExcludeVersion：目录名只含包名
+
+    url = package_url(download_base(source), package, version)
+    log(f"下载 {package} {version} <- {url}")
+
+    with tempfile.TemporaryDirectory() as work:
+        archive = os.path.join(work, "package.nupkg")
+        urllib.request.urlretrieve(url, archive)
+        os.makedirs(target, exist_ok=True)
+        with zipfile.ZipFile(archive) as bundle:
+            bundle.extractall(target)
+
+    log(f"已解压到 {target}")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except BaseException:
+        log(traceback.format_exc())
+        sys.exit(1)
