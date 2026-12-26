@@ -71,6 +71,15 @@ gMemoryDescriptor[] = {
   {"CPUXGPT",            0x10200000, 0x00001000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
   {"Top Ck Gen",         0x10210000, 0x00001000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
   {"UART0",              0x11002000, 0x00001000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
+  // V168: I2C 与 AUXADC 之前漏了映射。MT6328 的稳压器/充电芯片（NCP1854，I2C1 = 0x11008000）
+  // 在 MSDC 的 PowerControl 里要设 VMCH/VMC 电压，一访问就 Data abort（FAR=0x11008024，
+  // Translation fault, third level → CpuExceptionHandlerLib ASSERT）。地址取自 v168.dts：
+  // i2c@11007000 / 11008000 / 11009000 / 1100f000，adc@11001000。
+  {"I2C-0",              0x11007000, 0x00001000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
+  {"I2C-1",              0x11008000, 0x00001000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
+  {"I2C-2",              0x11009000, 0x00001000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
+  {"I2C-3",              0x1100F000, 0x00001000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
+  {"AUXADC",             0x11001000, 0x00001000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
   {"USB Controller",     0x11200000, 0x00010000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
   {"USB PHY",            0x11210000, 0x00001000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
   {"MSDC-0",             0x11230000, 0x00010000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
