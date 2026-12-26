@@ -34,6 +34,13 @@
 #define MSDC_CMD_TIMEOUT_US      5000000
 #define MSDC_DATA_TIMEOUT_US     30000000
 
+// V168: eMMC 识别阶段的两个常量
+//   OCR 电压窗口 2.7–3.6 V（bit23:16 = 0xFF，bit15 = 0x8000）。旧代码传 0，
+//   实际发出去的是 arg=0x40000000（只有 HCS），部分颗粒会一直 busy。
+#define EMMC_OCR_VOLTAGE_WINDOW  0x00FF8000
+//   CMD1 轮询上限：100 次 × 100 ms = 10 s，超时返回错误而不是死循环。
+#define EMMC_OP_COND_MAX_TRIES   100
+
 /**
   V168: tell whether TimeoutUs has elapsed since Start (a performance
   counter snapshot taken with GetPerformanceCounter()).
@@ -1417,6 +1424,7 @@ EmmcIdentification (
   EFI_STATUS Status;
   EFI_SD_MMC_PASS_THRU_PROTOCOL *PassThru;
   UINT32 Ocr;
+  UINT32 Attempt;
 
   PassThru = &Private->PassThru;
 
@@ -1436,16 +1444,34 @@ EmmcIdentification (
   }
 
   Ocr = 0;
-
-  do {
-    Status = EMMCSendOpCond (PassThru, Ocr, TRUE, &Ocr);
+  // V168: 两处改动
+  //   1) CMD1 必须带电压窗口（OCR bit23:0）。旧代码把 Ocr=0 当 VoltageWindow 传进去，
+  //      实际发出去的是 arg=0x40000000（只有 HCS，没有电压位），部分 eMMC 会一直报 busy；
+  //   2) 轮询加上上限。旧代码 `while ((Ocr & BIT31) == 0)` 没有超时，卡不 ready 就无限循环
+  //      （真机上表现为日志里 CMD1 一直刷屏）。
+  for (Attempt = 1; Attempt <= EMMC_OP_COND_MAX_TRIES; Attempt++) {
+    Status = EMMCSendOpCond (PassThru, EMMC_OCR_VOLTAGE_WINDOW, TRUE, &Ocr);
     if (EFI_ERROR (Status)) {
       DEBUG ((DEBUG_ERROR, "MsdcDxe: EMMCSendOpCond failed with status %r\n", Status));
       return Status;
     }
 
+    DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u CMD1 try %u/%u OCR=0x%08x %s\n",
+            Private->Index, Attempt, EMMC_OP_COND_MAX_TRIES, Ocr,
+            (Ocr & BIT31) ? "READY" : "busy"));
+
+    if ((Ocr & BIT31) != 0) {
+      break;
+    }
+
     MicroSecondDelay (100000);
-  } while ((Ocr & BIT31) == 0);
+  }
+
+  if ((Ocr & BIT31) == 0) {
+    DEBUG ((DEBUG_ERROR, "MsdcDxe: MSDC%u CMD1 never became ready (OCR=0x%08x), giving up\n",
+            Private->Index, Ocr));
+    return EFI_TIMEOUT;
+  }
 
   Status = CardAllSendCid (PassThru);
   if (EFI_ERROR (Status)) {
